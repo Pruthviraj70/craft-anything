@@ -8,10 +8,19 @@ const fn p(input: f64, output: f64, cache_read: f64) -> Price {
     Price { input_per_mtok: input, output_per_mtok: output, cache_read_per_mtok: Some(cache_read), cache_write_per_mtok: None }
 }
 
-/// Built-in list prices (USD per million tokens, first-party API rates, checked 2026-10; Opus 5.6 2026-12-22).
+/// Built-in list prices in USD per million tokens, at the Standard short-context rate where applicable.
 pub fn builtin(model: &str) -> Option<Price> {
+    builtin_for_request(model, 0)
+}
+
+fn builtin_for_request(model: &str, input_tokens: u64) -> Option<Price> {
     let m = model.rsplit('/').next().unwrap_or(model);
+    // OpenAI applies the long rates to the entire request above 272,000 input tokens.
+    let openai = |input, output, cache_read| {
+        if input_tokens > 272_000 { p(input * 2.0, output * 1.5, cache_read * 2.0) } else { p(input, output, cache_read) }
+    };
     Some(match m {
+        // Anthropic API rates (checked 2026-10; Opus 5.6 2026-12-22).
         "claude-opus-5-6" => p(4.0, 20.0, 0.20),
         "claude-opus-5-5" => p(4.0, 20.0, 0.20),
         "claude-sonnet-5-5" => p(2.0, 10.0, 0.20),
@@ -19,10 +28,23 @@ pub fn builtin(model: &str) -> Option<Price> {
         "claude-fable-5-1" => p(10.0, 50.0, 0.25),
         "claude-opus-5" => p(5.0, 25.0, 0.50),
         "claude-sonnet-5" => p(2.0, 10.0, 0.20),
+        // OpenAI Standard text-token rates (checked 2026-12-27).
+        // https://developers.openai.com/api/docs/models/gpt-5
+        "gpt-5" | "gpt-5-2025-08-07" => p(1.25, 10.0, 0.125),
+        // https://developers.openai.com/api/docs/pricing.md
+        "gpt-6.3-astra" | "gpt-6.2-astra" => openai(8.0, 40.0, 0.40),
+        "gpt-6.2-sol" | "gpt-6.1-sol" => openai(2.0, 10.0, 0.10),
+        "gpt-6.1-terra" => openai(1.0, 5.0, 0.05),
+        "gpt-6-luna" => openai(0.10, 0.50, 0.01),
         // OpenRouter's list price (checked 2026-11-03).
         "kimi-k3.1-pro" => p(2.0, 10.0, 0.20),
         _ => return None,
     })
+}
+
+/// Rate for a request with this many total input tokens, including cached tokens.
+pub(crate) fn for_request(model: &str, input_tokens: u64, overrides: &BTreeMap<String, Price>) -> Option<Price> {
+    overrides.get(model).copied().or_else(|| builtin_for_request(model, input_tokens))
 }
 
 /// Cost of one turn's usage, or `None` when the price is unknown. Local models cost nothing.
@@ -30,7 +52,8 @@ pub fn cost(model: &str, usage: &Usage, overrides: &BTreeMap<String, Price>, loc
     if local {
         return Some(0.0);
     }
-    let price = overrides.get(model).copied().or_else(|| builtin(model))?;
+    let total_input = usage.input_tokens.saturating_add(usage.cache_read_tokens).saturating_add(usage.cache_write_tokens);
+    let price = for_request(model, total_input, overrides)?;
     let per = |tokens: u64, rate: f64| tokens as f64 * rate / 1_000_000.0;
     let read = price.cache_read_per_mtok.unwrap_or(price.input_per_mtok * 0.1);
     let write = price.cache_write_per_mtok.unwrap_or(price.input_per_mtok * 1.25);

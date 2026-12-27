@@ -1553,6 +1553,62 @@ fn run(c: &mut Box<dyn Conversation>, text: &str) -> Vec<AgentEvent> {
 }
 
 #[test]
+fn openai_turn_estimates_apply_the_context_rate_to_cached_input_and_output() {
+    // Synthetic Chat Completions streams straddle the documented Standard pricing boundary.
+    for (input, input_rate, cached_rate, output_rate) in [(272_000, 8.0, 0.40, 40.0), (272_001, 16.0, 0.80, 60.0)] {
+        let cached = 200_000;
+        let output = 1_000;
+        let reply = chat_sse(&[
+            json!({"model":"gpt-6.3-astra","choices":[{"delta":{"content":"Ready."},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":input,"prompt_tokens_details":{"cached_tokens":cached},"completion_tokens":output}}),
+        ]);
+        let (url, _) = mock(vec![(200, "text/event-stream", reply)]);
+        let (hub, _dir) = hub_without_env();
+        add(&hub, "OpenAI", BackendKind::Openai, &url, Some("sk-test"));
+        let events = run(&mut hub.start(Some("OpenAI"), false).unwrap(), "Ready?");
+        let expected = (f64::from(input - cached) * input_rate + f64::from(cached) * cached_rate + f64::from(output) * output_rate) / 1_000_000.0;
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone { cost_usd: Some(cost), .. }) if (cost - expected).abs() < 1e-9), "{events:?}");
+    }
+}
+
+#[test]
+fn openai_turn_estimates_use_the_reported_model_and_its_exact_override() {
+    // Synthetic streams for the default model's documented snapshot and an unknown variant.
+    let snapshot = "gpt-5-2025-08-07";
+    let reply = |model: Option<&str>| {
+        let mut chunk = json!({
+            "choices":[{"delta":{"content":"Ready."},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":10_000,"completion_tokens":2_000}
+        });
+        if let Some(model) = model {
+            chunk["model"] = json!(model);
+        }
+        (200, "text/event-stream", chat_sse(&[chunk]))
+    };
+    let (url, _) = mock(vec![reply(None), reply(Some(snapshot)), reply(Some(snapshot)), reply(Some("gpt-5-unlisted"))]);
+    let (hub, _dir) = hub_without_env();
+    add(&hub, "OpenAI", BackendKind::Openai, &url, Some("sk-test"));
+    let estimate = || {
+        let events = run(&mut hub.start(Some("OpenAI"), false).unwrap(), "Ready?");
+        match events.last() {
+            Some(AgentEvent::TurnDone { cost_usd, .. }) => *cost_usd,
+            _ => panic!("{events:?}"),
+        }
+    };
+    let default_cost = estimate().expect("the default model has a price");
+    assert!((default_cost - 0.0325).abs() < 1e-9);
+    assert_eq!(estimate(), Some(default_cost), "the documented snapshot has the same rate");
+
+    let mut config = hub.config();
+    config
+        .prices
+        .insert(snapshot.into(), crate::config::Price { input_per_mtok: 3.0, output_per_mtok: 4.0, cache_read_per_mtok: None, cache_write_per_mtok: None });
+    hub.save_config(&config).unwrap();
+    assert!((estimate().expect("override has a price") - 0.038).abs() < 1e-9);
+    assert_eq!(estimate(), None);
+}
+
+#[test]
 fn anthropic_streaming_tool_loop_through_the_engine() {
     let turn1 = sse(&[
         json!({"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":1}}}),
