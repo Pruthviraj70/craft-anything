@@ -4,6 +4,7 @@
 use super::*;
 use craft_anything_platform::sync::Mutex;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 
@@ -1535,7 +1536,7 @@ fn add(h: &AiHub, name: &str, kind: BackendKind, base: &str, key: Option<&str>) 
     .unwrap();
 }
 
-fn run(c: &mut Box<dyn Conversation>, text: &str) -> Vec<AgentEvent> {
+pub(crate) fn run(c: &mut Box<dyn Conversation>, text: &str) -> Vec<AgentEvent> {
     c.send(text);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut all = Vec::new();
@@ -1552,30 +1553,39 @@ fn run(c: &mut Box<dyn Conversation>, text: &str) -> Vec<AgentEvent> {
     panic!("timed out: {all:?}");
 }
 
+// Parse original synthetic Chat Completions chunks without sending a request.
+pub(crate) fn openai_reply(chunks: &[Value], fallback: &str) -> crate::model::TurnResult {
+    let mut stream = openai::ChatStream::default();
+    for chunk in chunks {
+        stream.apply(&crate::http::SseEvent { event: None, data: chunk.to_string() }, &mut |_| {}).unwrap();
+    }
+    stream.finish(fallback).unwrap()
+}
+
 #[test]
 fn openai_turn_estimates_apply_the_context_rate_to_cached_input_and_output() {
-    // Synthetic Chat Completions streams straddle the documented Standard pricing boundary.
+    let client = openai::OpenAi::official(None, String::new(), "gpt-6.3-astra");
     for (input, input_rate, cached_rate, output_rate) in [(272_000, 8.0, 0.40, 40.0), (272_001, 16.0, 0.80, 60.0)] {
         let cached = 200_000;
         let output = 1_000;
-        let reply = chat_sse(&[
-            json!({"model":"gpt-6.3-astra","choices":[{"delta":{"content":"Ready."},"finish_reason":"stop"}]}),
-            json!({"choices":[],"usage":{"prompt_tokens":input,"prompt_tokens_details":{"cached_tokens":cached},"completion_tokens":output}}),
-        ]);
-        let (url, _) = mock(vec![(200, "text/event-stream", reply)]);
-        let (hub, _dir) = hub_without_env();
-        add(&hub, "OpenAI", BackendKind::Openai, &url, Some("sk-test"));
-        let events = run(&mut hub.start(Some("OpenAI"), false).unwrap(), "Ready?");
+        let reply = openai_reply(
+            &[
+                json!({"choices":[{"delta":{"content":"Ready."},"finish_reason":"stop"}],"usage":{"prompt_tokens":input,"completion_tokens":output}}),
+                json!({"choices":[],"usage":{"prompt_tokens_details":{"cached_tokens":cached}}}),
+            ],
+            &client.model(),
+        );
+        let cost = price::turn_cost(&reply, &BTreeMap::new(), false, client.uses_openai_standard_rates()).unwrap();
         let expected = (f64::from(input - cached) * input_rate + f64::from(cached) * cached_rate + f64::from(output) * output_rate) / 1_000_000.0;
-        assert!(matches!(events.last(), Some(AgentEvent::TurnDone { cost_usd: Some(cost), .. }) if (cost - expected).abs() < 1e-9), "{events:?}");
+        assert!((cost - expected).abs() < 1e-9);
     }
 }
 
 #[test]
 fn openai_turn_estimates_use_the_reported_model_and_its_exact_override() {
-    // Synthetic streams for the default model's documented snapshot and an unknown variant.
+    let client = openai::OpenAi::official(Some("https://api.openai.com/v1/"), String::new(), "");
     let snapshot = "gpt-5-2025-08-07";
-    let reply = |model: Option<&str>| {
+    let estimate = |model: Option<&str>, prices: &BTreeMap<String, crate::config::Price>| {
         let mut chunk = json!({
             "choices":[{"delta":{"content":"Ready."},"finish_reason":"stop"}],
             "usage":{"prompt_tokens":10_000,"completion_tokens":2_000}
@@ -1583,29 +1593,49 @@ fn openai_turn_estimates_use_the_reported_model_and_its_exact_override() {
         if let Some(model) = model {
             chunk["model"] = json!(model);
         }
-        (200, "text/event-stream", chat_sse(&[chunk]))
+        let reply = openai_reply(&[chunk], &client.model());
+        price::turn_cost(&reply, prices, false, client.uses_openai_standard_rates())
     };
-    let (url, _) = mock(vec![reply(None), reply(Some(snapshot)), reply(Some(snapshot)), reply(Some("gpt-5-unlisted"))]);
-    let (hub, _dir) = hub_without_env();
-    add(&hub, "OpenAI", BackendKind::Openai, &url, Some("sk-test"));
-    let estimate = || {
-        let events = run(&mut hub.start(Some("OpenAI"), false).unwrap(), "Ready?");
-        match events.last() {
-            Some(AgentEvent::TurnDone { cost_usd, .. }) => *cost_usd,
-            _ => panic!("{events:?}"),
-        }
-    };
-    let default_cost = estimate().expect("the default model has a price");
+    let mut prices = BTreeMap::new();
+    let default_cost = estimate(None, &prices).expect("the default model has a price");
     assert!((default_cost - 0.0325).abs() < 1e-9);
-    assert_eq!(estimate(), Some(default_cost), "the documented snapshot has the same rate");
+    assert_eq!(estimate(Some(snapshot), &prices), Some(default_cost), "the documented snapshot has the same rate");
+    prices.insert(snapshot.into(), crate::config::Price { input_per_mtok: 3.0, output_per_mtok: 4.0, cache_read_per_mtok: None, cache_write_per_mtok: None });
+    assert!((estimate(Some(snapshot), &prices).unwrap() - 0.038).abs() < 1e-9);
+    assert_eq!(estimate(Some("gpt-5-unlisted"), &prices), None);
+}
 
-    let mut config = hub.config();
-    config
-        .prices
-        .insert(snapshot.into(), crate::config::Price { input_per_mtok: 3.0, output_per_mtok: 4.0, cache_read_per_mtok: None, cache_write_per_mtok: None });
-    hub.save_config(&config).unwrap();
-    assert!((estimate().expect("override has a price") - 0.038).abs() < 1e-9);
-    assert_eq!(estimate(), None);
+#[test]
+fn openai_turn_estimates_require_the_first_party_endpoint_or_exact_override() {
+    // Synthetic responses from endpoints that do not bill at OpenAI's Standard rates.
+    for (kind, model) in [(BackendKind::Openrouter, "openai/gpt-5"), (BackendKind::Openai, "gpt-5")] {
+        let reply = chat_sse(&[json!({
+            "model":model,
+            "choices":[{"delta":{"content":"Ready."},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":10_000,"completion_tokens":2_000}
+        })]);
+        let (url, _) = mock(vec![(200, "text/event-stream", reply.clone()), (200, "text/event-stream", reply)]);
+        let (hub, _dir) = hub_without_env();
+        hub.add_backend(
+            BackendConfig { name: "Mock".into(), kind, model: model.into(), base_url: Some(url), ssh_host: None, enabled: true },
+            Some("sk-test".into()),
+        )
+        .unwrap();
+        let estimate = || {
+            let events = run(&mut hub.start(Some("Mock"), false).unwrap(), "Ready?");
+            match events.last() {
+                Some(AgentEvent::TurnDone { cost_usd, .. }) => *cost_usd,
+                _ => panic!("{events:?}"),
+            }
+        };
+        assert_eq!(estimate(), None, "{kind:?}");
+        let mut config = hub.config();
+        config
+            .prices
+            .insert(model.into(), crate::config::Price { input_per_mtok: 3.0, output_per_mtok: 4.0, cache_read_per_mtok: None, cache_write_per_mtok: None });
+        hub.save_config(&config).unwrap();
+        assert!((estimate().unwrap() - 0.038).abs() < 1e-9);
+    }
 }
 
 #[test]
