@@ -111,13 +111,20 @@ fn counts(h: &Hold, now: u64, pid: u32, live: &BTreeSet<String>) -> bool {
     fresh && sane
 }
 
-/// What a request could cost at most: `input_tokens` at the dearer of the input and cache-write
-/// rates, plus `max_tokens` of output. Input is estimated, so use the higher rate
+/// What a request could cost at most: `input_tokens` at the highest input or cache
+/// rate, plus `max_tokens` of output. Input is estimated, so use the higher rate
 /// when the model has tiers. `None` when no price is known for `model`.
 fn worst_case(model: &str, input_tokens: u64, max_tokens: u32, prices: &BTreeMap<String, Price>, openai_standard: bool) -> Option<f64> {
-    let price = crate::price::for_request(model, None, prices, openai_standard)?;
-    let input = price.input_per_mtok.max(price.cache_write_per_mtok.unwrap_or(price.input_per_mtok * 1.25));
-    let usd = input_tokens as f64 * input / 1_000_000.0 + f64::from(max_tokens) * price.output_per_mtok / 1_000_000.0;
+    let estimate = |price: Price| {
+        let read = price.cache_read_per_mtok.unwrap_or(price.input_per_mtok * 0.1);
+        let write = price.cache_write_per_mtok.unwrap_or(price.input_per_mtok * 1.25);
+        let input = price.input_per_mtok.max(read).max(write);
+        input_tokens as f64 * input / 1_000_000.0 + f64::from(max_tokens) * price.output_per_mtok / 1_000_000.0
+    };
+    let requested = crate::price::for_request(model, None, prices, openai_standard)?;
+    // If the reply identifies its snapshot, an exact snapshot override wins over the alias.
+    let snapshot = crate::price::openai_snapshot(model, openai_standard).and_then(|id| prices.get(id)).copied();
+    let usd = std::iter::once(requested).chain(snapshot).map(estimate).reduce(f64::max)?;
     usd.is_finite().then_some(usd)
 }
 
@@ -769,6 +776,76 @@ mod tests {
         assert!(decision.is_err(), "{decision:?}");
         let reason = gate.take_refused();
         assert!(matches!(reason, Some(Spend::Next { .. })), "{reason:?}");
+    }
+
+    #[test]
+    fn openai_alias_settlement_uses_the_same_eligible_overrides_as_admission() {
+        use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
+        use crate::model::{ChatModel, Delta, Stop, TurnRequest, TurnResult};
+        use crate::tests::{openai_reply, run};
+        use serde_json::json;
+
+        // Synthetic Chat Completions payload with the official client's billing identity.
+        struct Snapshot(crate::openai::OpenAi);
+        impl ChatModel for Snapshot {
+            fn model(&self) -> String {
+                self.0.model()
+            }
+
+            fn uses_openai_standard_rates(&self) -> bool {
+                self.0.uses_openai_standard_rates()
+            }
+
+            fn turn(&mut self, _: &TurnRequest<'_>, _: &mut dyn FnMut(Delta), _: &Stop) -> Result<TurnResult, ToolError> {
+                Ok(openai_reply(
+                    &[json!({
+                        "model":"gpt-5-2025-08-07",
+                        "choices":[{"delta":{"content":"Ready."},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":1_000,"completion_tokens":1_000}
+                    })],
+                    &self.model(),
+                ))
+            }
+        }
+
+        let alias = ("gpt-5".to_string(), Price { input_per_mtok: 0.5, output_per_mtok: 5.0, cache_read_per_mtok: None, cache_write_per_mtok: None });
+        let snapshot =
+            ("gpt-5-2025-08-07".to_string(), Price { input_per_mtok: 2.0, output_per_mtok: 30.0, cache_read_per_mtok: None, cache_write_per_mtok: None });
+        for (prices, limit, expected) in [
+            (BTreeMap::from([alias.clone()]), 0.40, Some(0.0055)),
+            (BTreeMap::from([snapshot.clone()]), 0.80, None),
+            (BTreeMap::from([snapshot.clone()]), 3.0, Some(0.032)),
+            (BTreeMap::from([alias.clone(), snapshot.clone()]), 0.40, None),
+            (BTreeMap::from([alias, snapshot]), 3.0, Some(0.032)),
+            (BTreeMap::new(), 1.0, Some(0.01125)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = project(dir.path(), Some(limit), 0.0);
+            let gate = SpendGate::new(&root);
+            let model = Snapshot(crate::openai::OpenAi::official(None, String::new(), "gpt-5"));
+            let slot = ModelSlot {
+                name: "Mock".into(),
+                model: Box::new(model),
+                local: false,
+                effort: None,
+                max_turns: 1,
+                context_tokens: 0,
+                tools: Default::default(),
+            };
+            let host = Arc::new(EngineHost(Arc::new(craft_anything_engine::Engine::new(craft_anything_engine::testing::session()))));
+            let cfg = LoopConfig { spend_gate: Some(gate.clone()), prices, ..Default::default() };
+            let mut conversation: Box<dyn crate::Conversation> = Box::new(ApiConversation::start(host, vec![slot], cfg).unwrap());
+            let events = run(&mut conversation, "Ready?");
+            let Some(crate::AgentEvent::TurnDone { cost_usd, .. }) = events.last() else { panic!("{events:?}") };
+            if let Some(expected) = expected {
+                assert!((cost_usd.unwrap() - expected).abs() < 1e-9, "{events:?}");
+                assert!((held_in(&read(&root).unwrap()).0 - expected).abs() < 1e-9);
+                gate.recorded_with(true, || ProjectUsage::update(&root, |u| u.add_turn(1_000, 1_000, *cost_usd, false))).unwrap();
+                assert!((ProjectUsage::read(&root).known().unwrap().api_billed_usd - expected).abs() < 1e-9);
+            } else {
+                assert!(matches!(gate.take_refused(), Some(Spend::Next { .. })), "{events:?}");
+            }
+        }
     }
 
     #[test]

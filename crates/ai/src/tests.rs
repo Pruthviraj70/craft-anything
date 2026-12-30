@@ -1575,7 +1575,7 @@ fn openai_turn_estimates_apply_the_context_rate_to_cached_input_and_output() {
             ],
             &client.model(),
         );
-        let cost = price::turn_cost(&reply, &BTreeMap::new(), false, client.uses_openai_standard_rates()).unwrap();
+        let cost = price::turn_cost(&client.model(), &reply, &BTreeMap::new(), false, client.uses_openai_standard_rates()).unwrap();
         let expected = (f64::from(input - cached) * input_rate + f64::from(cached) * cached_rate + f64::from(output) * output_rate) / 1_000_000.0;
         assert!((cost - expected).abs() < 1e-9);
     }
@@ -1594,7 +1594,7 @@ fn openai_turn_estimates_use_the_reported_model_and_its_exact_override() {
             chunk["model"] = json!(model);
         }
         let reply = openai_reply(&[chunk], &client.model());
-        price::turn_cost(&reply, prices, false, client.uses_openai_standard_rates())
+        price::turn_cost(&client.model(), &reply, prices, false, client.uses_openai_standard_rates())
     };
     let mut prices = BTreeMap::new();
     let default_cost = estimate(None, &prices).expect("the default model has a price");

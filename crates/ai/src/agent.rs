@@ -607,7 +607,7 @@ impl AgentLoop {
             self.last_history_estimate = context::estimate_tokens(&self.history).max(1);
             self.last_overhead_estimate = self.sent_overhead_estimate;
             let Some(slot) = self.chain.get(self.current) else { break };
-            let cost = price::turn_cost(&result, &self.cfg.prices, slot.local, slot.model.uses_openai_standard_rates());
+            let cost = price::turn_cost(&slot.model.model(), &result, &self.cfg.prices, slot.local, slot.model.uses_openai_standard_rates());
             usage_incomplete |= result.usage_incomplete;
             self.meter.add(result.usage, cost);
             msg_usage.add(result.usage);
@@ -800,7 +800,7 @@ impl AgentLoop {
         let text = match summary {
             Some(Ok(r)) => {
                 let Some(slot) = self.chain.get(self.current) else { return Ok(None) };
-                let cost = price::turn_cost(&r, &self.cfg.prices, slot.local, slot.model.uses_openai_standard_rates());
+                let cost = price::turn_cost(&slot.model.model(), &r, &self.cfg.prices, slot.local, slot.model.uses_openai_standard_rates());
                 if let Some(t) = ticket {
                     t.settle(cost);
                 }
@@ -933,7 +933,7 @@ impl AgentLoop {
             // request. An incomplete reply or another failure leaves the estimated hold in place.
             if let Some(t) = ticket {
                 match &r {
-                    Ok(r) => t.settle(price::turn_cost(r, &self.cfg.prices, slot.local, slot.model.uses_openai_standard_rates())),
+                    Ok(r) => t.settle(price::turn_cost(&slot.model.model(), r, &self.cfg.prices, slot.local, slot.model.uses_openai_standard_rates())),
                     Err(e) if crate::http::never_answered(e) => t.settle(Some(0.0)),
                     Err(_) => drop(t),
                 }
